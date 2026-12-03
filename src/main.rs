@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::io::{self, Write};
@@ -8,12 +8,158 @@ use std::sync::{Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
+struct TargetSpec {
+    name: &'static str,
+    risky: bool,
+    warning: &'static str,
+    markers: &'static [&'static str],
+}
+
+const TARGET_SPECS: &[TargetSpec] = &[
+    TargetSpec {
+        name: "node_modules",
+        risky: false,
+        warning: "",
+        markers: &[],
+    },
+    TargetSpec {
+        name: ".nuxt",
+        risky: false,
+        warning: "",
+        markers: &[],
+    },
+    TargetSpec {
+        name: ".output",
+        risky: false,
+        warning: "",
+        markers: &[],
+    },
+    TargetSpec {
+        name: ".next",
+        risky: false,
+        warning: "",
+        markers: &[],
+    },
+    TargetSpec {
+        name: ".svelte-kit",
+        risky: false,
+        warning: "",
+        markers: &[],
+    },
+    TargetSpec {
+        name: ".astro",
+        risky: false,
+        warning: "",
+        markers: &[],
+    },
+    TargetSpec {
+        name: ".angular",
+        risky: false,
+        warning: "",
+        markers: &[],
+    },
+    TargetSpec {
+        name: ".docusaurus",
+        risky: false,
+        warning: "",
+        markers: &[],
+    },
+    TargetSpec {
+        name: ".turbo",
+        risky: false,
+        warning: "",
+        markers: &[],
+    },
+    TargetSpec {
+        name: ".parcel-cache",
+        risky: false,
+        warning: "",
+        markers: &[],
+    },
+    TargetSpec {
+        name: "target",
+        risky: false,
+        warning: "",
+        markers: &["Cargo.toml", "pom.xml"],
+    },
+    TargetSpec {
+        name: "__pycache__",
+        risky: false,
+        warning: "",
+        markers: &[],
+    },
+    TargetSpec {
+        name: ".gradle",
+        risky: false,
+        warning: "",
+        markers: &[],
+    },
+    TargetSpec {
+        name: ".cxx",
+        risky: false,
+        warning: "",
+        markers: &[],
+    },
+    TargetSpec {
+        name: "Pods",
+        risky: false,
+        warning: "",
+        markers: &["Podfile"],
+    },
+    // Risky: may contain committed assets, manual installs, or non-generated files.
+    TargetSpec {
+        name: "dist",
+        risky: true,
+        warning: "may contain committed release/build files",
+        markers: &["package.json", "pyproject.toml", "setup.py", "Cargo.toml"],
+    },
+    TargetSpec {
+        name: "build",
+        risky: true,
+        warning: "may contain source scripts or non-generated files",
+        markers: &[
+            "package.json",
+            "build.gradle",
+            "build.gradle.kts",
+            "CMakeLists.txt",
+            "Makefile",
+            "pyproject.toml",
+            "setup.py",
+        ],
+    },
+    TargetSpec {
+        name: "out",
+        risky: true,
+        warning: "may contain non-generated output or committed files",
+        markers: &["package.json", "next.config.js", "next.config.mjs", "next.config.ts"],
+    },
+    TargetSpec {
+        name: "output",
+        risky: true,
+        warning: "may contain non-generated output or user data",
+        markers: &[],
+    },
+    TargetSpec {
+        name: ".venv",
+        risky: true,
+        warning: "may contain manually installed packages without a lockfile/requirements.txt",
+        markers: &[],
+    },
+    TargetSpec {
+        name: "vendor",
+        risky: true,
+        warning: "may contain committed dependencies",
+        markers: &["composer.json", "go.mod", "Gemfile"],
+    },
+];
+
 struct Config {
     base_dir: PathBuf,
     sort_by_size: bool,
     dry_run: bool,
     no_size: bool,
     workers: usize,
+    targets_arg: Option<String>,
 }
 
 struct Item {
@@ -21,6 +167,8 @@ struct Item {
     path: PathBuf,
     size: Option<u64>,
     age_days: Option<u64>,
+    risky: bool,
+    warning: &'static str,
 }
 
 fn default_base_dir() -> PathBuf {
@@ -42,6 +190,7 @@ fn parse_args() -> Result<Config, i32> {
     let mut dry_run = false;
     let mut no_size = false;
     let mut workers = default_workers();
+    let mut targets_arg = None;
 
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -51,6 +200,8 @@ fn parse_args() -> Result<Config, i32> {
                     "Usage: nodekilla [TARGET_DIR] [OPTIONS]\n\n\
                      Options:\n  \
                        TARGET_DIR       Directory to scan (default: directory of executable)\n  \
+                       -t, --targets X  Folders to target: 'node', 'safe', 'all', or comma list\n                   \
+                                        (e.g. node_modules,.nuxt,target). Prompts if omitted.\n  \
                        -s, --sort-size  Sort results by size descending\n  \
                        -n, --dry-run    Simulate deletion without removing files\n  \
                        --no-size        Skip folder size calculation for fast previews\n  \
@@ -62,6 +213,13 @@ fn parse_args() -> Result<Config, i32> {
             "--sort-size" | "-s" => sort_by_size = true,
             "--dry-run" | "-n" => dry_run = true,
             "--no-size" => no_size = true,
+            "--targets" | "-t" => {
+                let Some(val) = args.next() else {
+                    eprintln!("Missing value for {arg}");
+                    return Err(1);
+                };
+                targets_arg = Some(val);
+            }
             "--workers" | "-j" => {
                 let Some(val) = args.next() else {
                     eprintln!("Missing value for {arg}");
@@ -104,7 +262,82 @@ fn parse_args() -> Result<Config, i32> {
         dry_run,
         no_size,
         workers,
+        targets_arg,
     })
+}
+
+fn resolve_targets_from_str(input: &str) -> Result<Vec<&'static TargetSpec>, String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("node") {
+        return Ok(vec![&TARGET_SPECS[0]]);
+    }
+    if trimmed.eq_ignore_ascii_case("safe") {
+        return Ok(TARGET_SPECS.iter().filter(|s| !s.risky).collect());
+    }
+    if trimmed.eq_ignore_ascii_case("all") {
+        return Ok(TARGET_SPECS.iter().collect());
+    }
+
+    let mut chosen = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in trimmed.replace(',', " ").split_whitespace() {
+        let token = raw.trim();
+        if let Ok(idx) = token.parse::<usize>() {
+            if idx >= 1 && idx <= TARGET_SPECS.len() {
+                let spec = &TARGET_SPECS[idx - 1];
+                if seen.insert(spec.name) {
+                    chosen.push(spec);
+                }
+                continue;
+            }
+        }
+        if let Some(spec) = TARGET_SPECS.iter().find(|s| s.name == token) {
+            if seen.insert(spec.name) {
+                chosen.push(spec);
+            }
+        } else {
+            return Err(format!("Unknown target: '{token}'"));
+        }
+    }
+
+    if chosen.is_empty() {
+        Err("No valid targets selected".to_string())
+    } else {
+        Ok(chosen)
+    }
+}
+
+fn choose_targets(cfg: &Config) -> Option<Vec<&'static TargetSpec>> {
+    if let Some(ref arg) = cfg.targets_arg {
+        match resolve_targets_from_str(arg) {
+            Ok(list) => return Some(list),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    println!("\nSelect target folders to scan:");
+    for (i, spec) in TARGET_SPECS.iter().enumerate() {
+        let tag = if spec.risky { " [!]" } else { "" };
+        println!("  [{:>2}] {}{}", i + 1, spec.name, tag);
+    }
+    println!("\n  [!] = May not be auto-generated; verify before deleting.");
+    println!("  Presets: Enter = node_modules only | 'safe' = non-risky | 'all' = everything");
+    println!("  Or enter numbers/names separated by space or comma (e.g. 1 2 3 or node_modules,target)");
+
+    loop {
+        let line = prompt_line("\nTargets [node_modules]: ")?;
+        let trimmed = line.trim();
+        if matches!(trimmed.to_lowercase().as_str(), "q" | "quit" | "exit") {
+            return None;
+        }
+        match resolve_targets_from_str(trimmed) {
+            Ok(list) => return Some(list),
+            Err(e) => println!("  {e}, try again."),
+        }
+    }
 }
 
 /// Pure-std bounded work-sharing queue using a single Mutex + Condvar thread pool.
@@ -171,9 +404,20 @@ fn age_in_days(path: &Path) -> Option<u64> {
     Some(elapsed.as_secs() / 86_400)
 }
 
-/// Phase 1: Discover all `node_modules` folders using one shared worker pool.
-fn discover_node_modules(base: &Path, workers: usize) -> Vec<PathBuf> {
-    let found = Mutex::new(Vec::<PathBuf>::new());
+fn has_required_marker(parent_dir: &Path, markers: &[&str]) -> bool {
+    if markers.is_empty() {
+        return true;
+    }
+    markers.iter().any(|m| parent_dir.join(m).exists())
+}
+
+/// Phase 1: Discover all selected target folders using one shared worker pool.
+fn discover_targets(
+    base: &Path,
+    workers: usize,
+    target_map: &HashMap<&'static str, &'static TargetSpec>,
+) -> Vec<(PathBuf, &'static TargetSpec)> {
+    let found = Mutex::new(Vec::<(PathBuf, &'static TargetSpec)>::new());
 
     parallel_work_queue(vec![base.to_path_buf()], workers, |dir| {
         let mut subdirs = Vec::new();
@@ -190,12 +434,14 @@ fn discover_node_modules(base: &Path, workers: usize) -> Vec<PathBuf> {
                 let name = entry.file_name();
                 let name_str = name.to_string_lossy();
 
-                if name_str == "node_modules" {
-                    local_found.push(entry.path());
-                    continue; // Never descend into node_modules
+                if let Some(&spec) = target_map.get(name_str.as_ref()) {
+                    if has_required_marker(&dir, spec.markers) {
+                        local_found.push((entry.path(), spec));
+                        continue; // Never descend into matched target folders
+                    }
                 }
                 if name_str.starts_with('.') {
-                    continue; // Never descend into hidden directories
+                    continue; // Never descend into hidden directories (.git, etc.)
                 }
                 subdirs.push(entry.path());
             }
@@ -210,7 +456,7 @@ fn discover_node_modules(base: &Path, workers: usize) -> Vec<PathBuf> {
     found.into_inner().unwrap()
 }
 
-/// Phase 2: Size ALL discovered `node_modules` folders using ONE reused worker pool.
+/// Phase 2: Size ALL discovered target folders using ONE reused worker pool.
 fn size_all_parallel(paths: &[PathBuf], workers: usize) -> Vec<u64> {
     let totals: Vec<AtomicU64> = (0..paths.len()).map(|_| AtomicU64::new(0)).collect();
     let initial: Vec<(usize, PathBuf)> = paths
@@ -248,28 +494,33 @@ fn size_all_parallel(paths: &[PathBuf], workers: usize) -> Vec<u64> {
     totals.into_iter().map(AtomicU64::into_inner).collect()
 }
 
-fn scan_projects(cfg: &Config) -> (Vec<Item>, Duration, Option<Duration>) {
+fn scan_projects(
+    cfg: &Config,
+    target_map: &HashMap<&'static str, &'static TargetSpec>,
+) -> (Vec<Item>, Duration, Option<Duration>) {
     let discover_start = Instant::now();
-    let nm_paths = discover_node_modules(&cfg.base_dir, cfg.workers);
+    let discovered = discover_targets(&cfg.base_dir, cfg.workers, target_map);
     let discover_elapsed = discover_start.elapsed();
 
-    if nm_paths.is_empty() {
+    if discovered.is_empty() {
         return (Vec::new(), discover_elapsed, None);
     }
 
+    let paths: Vec<PathBuf> = discovered.iter().map(|(p, _)| p.clone()).collect();
+
     let (sizes, size_elapsed) = if cfg.no_size {
-        (vec![None; nm_paths.len()], None)
+        (vec![None; paths.len()], None)
     } else {
         let size_start = Instant::now();
-        let raw_sizes = size_all_parallel(&nm_paths, cfg.workers);
+        let raw_sizes = size_all_parallel(&paths, cfg.workers);
         let elapsed = size_start.elapsed();
         (raw_sizes.into_iter().map(Some).collect(), Some(elapsed))
     };
 
-    let mut items: Vec<Item> = nm_paths
+    let mut items: Vec<Item> = discovered
         .into_iter()
         .zip(sizes)
-        .map(|(path, size)| {
+        .map(|((path, spec), size)| {
             let project = path
                 .strip_prefix(&cfg.base_dir)
                 .ok()
@@ -284,6 +535,8 @@ fn scan_projects(cfg: &Config) -> (Vec<Item>, Duration, Option<Duration>) {
                 path,
                 size,
                 age_days,
+                risky: spec.risky,
+                warning: spec.warning,
             }
         })
         .collect();
@@ -387,12 +640,17 @@ fn rel_display(path: &Path, base: &Path) -> String {
         .to_string()
 }
 
-fn is_safe_target(path: &Path, base: &Path) -> bool {
-    let is_nm = path
+fn is_safe_target(
+    path: &Path,
+    base: &Path,
+    target_map: &HashMap<&'static str, &'static TargetSpec>,
+) -> bool {
+    let is_allowed = path
         .file_name()
-        .map(|n| n == "node_modules")
+        .and_then(|n| n.to_str())
+        .map(|n| target_map.contains_key(n))
         .unwrap_or(false);
-    if !is_nm {
+    if !is_allowed {
         return false;
     }
     match (fs::canonicalize(path), fs::canonicalize(base)) {
@@ -407,20 +665,33 @@ fn main() {
         Err(code) => std::process::exit(code),
     };
 
+    let Some(chosen_targets) = choose_targets(&cfg) else {
+        println!("Aborted. Nothing deleted.");
+        return;
+    };
+
+    let target_map: HashMap<&'static str, &'static TargetSpec> = chosen_targets
+        .iter()
+        .map(|&spec| (spec.name, spec))
+        .collect();
+
+    let target_names: Vec<&str> = chosen_targets.iter().map(|s| s.name).collect();
+
     println!(
-        "\nScanning projects in: {} (workers: {})",
+        "\nScanning projects in: {} (workers: {}, targets: {})",
         cfg.base_dir.display(),
-        cfg.workers
+        cfg.workers,
+        target_names.join(", ")
     );
     if cfg.dry_run {
         println!("(DRY RUN mode: no files will be deleted)");
     }
 
-    let (mut items, discover_elapsed, size_elapsed) = scan_projects(&cfg);
+    let (mut items, discover_elapsed, size_elapsed) = scan_projects(&cfg, &target_map);
 
     if items.is_empty() {
         println!(
-            "\nNo node_modules folders found (discovery: {:.2}s). Nothing to do. 🎉",
+            "\nNo matching folders found (discovery: {:.2}s). Nothing to do.",
             discover_elapsed.as_secs_f64()
         );
         return;
@@ -432,27 +703,38 @@ fn main() {
 
     match size_elapsed {
         Some(se) => println!(
-            "\nFound {} node_modules (discovery: {:.2}s, sizing: {:.2}s):\n",
+            "\nFound {} folder(s) (discovery: {:.2}s, sizing: {:.2}s):\n",
             items.len(),
             discover_elapsed.as_secs_f64(),
             se.as_secs_f64()
         ),
         None => println!(
-            "\nFound {} node_modules (discovery: {:.2}s, sizing: skipped):\n",
+            "\nFound {} folder(s) (discovery: {:.2}s, sizing: skipped):\n",
             items.len(),
             discover_elapsed.as_secs_f64()
         ),
     }
 
+    let mut any_risky_found = false;
     for (idx, item) in items.iter().enumerate() {
         let i = idx + 1;
         let rel = rel_display(&item.path, &cfg.base_dir);
+        let flag = if item.risky {
+            any_risky_found = true;
+            " [!]"
+        } else {
+            "    "
+        };
         println!(
-            "  [{i:>2}] {:<20} {:>10}  {:>7}  ({rel})",
+            "  [{i:>2}]{flag} {:<20} {:>10}  {:>7}  ({rel})",
             item.project,
             format_size(item.size),
             format_age(item.age_days)
         );
+    }
+
+    if any_risky_found {
+        println!("\n  [!] WARNING: Marked folders may not be auto-generated. Check git status / .gitignore first.");
     }
 
     if !cfg.no_size {
@@ -506,11 +788,27 @@ fn main() {
     }
 
     for item in &to_delete {
+        let tag = if item.risky { " [WARNING]" } else { "" };
         println!(
-            "  - {} ({})",
+            "  - {} ({}){tag}",
             rel_display(&item.path, &cfg.base_dir),
             format_size(item.size)
         );
+    }
+
+    let risky_selected: Vec<&&Item> = to_delete.iter().filter(|i| i.risky).collect();
+    if !risky_selected.is_empty() {
+        println!("\n============================================================");
+        println!("  WARNING: {} selected folder(s) may NOT be auto-generated:", risky_selected.len());
+        for item in &risky_selected {
+            println!(
+                "    ! {} — {}",
+                rel_display(&item.path, &cfg.base_dir),
+                item.warning
+            );
+        }
+        println!("  Verify these are gitignored or safely regenerable before continuing.");
+        println!("============================================================");
     }
 
     if cfg.dry_run {
@@ -549,7 +847,7 @@ fn main() {
                     let item = to_delete[idx];
                     let rel = rel_display(&item.path, &cfg.base_dir);
 
-                    if !is_safe_target(&item.path, &cfg.base_dir) {
+                    if !is_safe_target(&item.path, &cfg.base_dir, &target_map) {
                         let _g = output_lock.lock().unwrap();
                         println!("  ✘ SKIPPED {rel}: failed safety path check");
                         *failed.lock().unwrap() += 1;
