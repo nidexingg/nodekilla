@@ -2,6 +2,9 @@
 
 See what **🦀NODEKILLA.RS** has changed:
 
+## v0.4.0
+- feat(scan): support multiple cleanup for other temporary generated folders like .nuxt, target, dist, etc, targets via -t/--targets flags.
+
 ## v0.3.0
 
 - perf(scan): Split discovery and sizing into separate parallel phases, with directory-level tasks shared across workers.
